@@ -1,5 +1,15 @@
+use crate::parser::BoundingBox;
+
 pub type Mat4 = [[f32; 4]; 4];
 pub type Vec3 = [f32; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraPreset {
+    Isometric,
+    Top,
+    Front,
+    Side,
+}
 
 pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -78,7 +88,7 @@ pub fn perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     // WGPU uses [0, 1] NDC depth range (not OpenGL's [-1, 1])
     let range_inv = 1.0 / (near - far);
     [
-        [f / aspect, 0.0, 0.0, 0.0],
+        [f / aspect.max(0.01), 0.0, 0.0, 0.0],
         [0.0, f, 0.0, 0.0],
         [0.0, 0.0, far * range_inv, -1.0],
         [0.0, 0.0, near * far * range_inv, 0.0],
@@ -100,50 +110,6 @@ pub fn orthographic(left: f32, right: f32, bottom: f32, top: f32, near: f32, far
     ]
 }
 
-#[allow(dead_code)]
-pub fn rotate_y(angle: f32) -> Mat4 {
-    let c = angle.cos();
-    let s = angle.sin();
-    [
-        [c, 0.0, -s, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [s, 0.0, c, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-}
-
-#[allow(dead_code)]
-pub fn rotate_x(angle: f32) -> Mat4 {
-    let c = angle.cos();
-    let s = angle.sin();
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, c, s, 0.0],
-        [0.0, -s, c, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-}
-
-#[allow(dead_code)]
-pub fn translate(x: f32, y: f32, z: f32) -> Mat4 {
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [x, y, z, 1.0],
-    ]
-}
-
-#[allow(dead_code)]
-pub fn scale(s: f32) -> Mat4 {
-    [
-        [s, 0.0, 0.0, 0.0],
-        [0.0, s, 0.0, 0.0],
-        [0.0, 0.0, s, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-}
-
 pub struct Camera3D {
     pub distance: f32,
     pub yaw: f32,
@@ -154,11 +120,14 @@ pub struct Camera3D {
 }
 
 impl Camera3D {
+    pub const DEFAULT_YAW: f32 = -0.78;
+    pub const DEFAULT_PITCH: f32 = 0.62;
+
     pub fn new(target: Vec3, distance: f32) -> Self {
         Self {
             distance,
-            yaw: 0.0,
-            pitch: 0.5,
+            yaw: Self::DEFAULT_YAW,
+            pitch: Self::DEFAULT_PITCH,
             target,
             initial_target: target,
             initial_distance: distance,
@@ -168,19 +137,42 @@ impl Camera3D {
     pub fn reset(&mut self) {
         self.target = self.initial_target;
         self.distance = self.initial_distance;
-        self.yaw = 0.0;
-        self.pitch = 0.5;
+        self.yaw = Self::DEFAULT_YAW;
+        self.pitch = Self::DEFAULT_PITCH;
     }
 
+    #[allow(dead_code)]
     pub fn center_on(&mut self, target: Vec3) {
         self.target = target;
     }
 
-    pub fn fit(&mut self, target: Vec3, distance: f32) {
-        self.target = target;
-        self.distance = distance;
-        self.yaw = 0.0;
-        self.pitch = 0.5;
+    pub fn fit_bounds(&mut self, bounds: &BoundingBox) {
+        let c = bounds.center();
+        let s = bounds.size();
+        let diag = (s.x * s.x + s.y * s.y + s.z * s.z).sqrt().max(5.0);
+        self.target = [c.x, c.y, c.z];
+        self.distance = diag * 1.15;
+    }
+
+    pub fn set_preset(&mut self, preset: CameraPreset) {
+        match preset {
+            CameraPreset::Isometric => {
+                self.yaw = Self::DEFAULT_YAW;
+                self.pitch = Self::DEFAULT_PITCH;
+            }
+            CameraPreset::Top => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 1.54;
+            }
+            CameraPreset::Front => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.08;
+            }
+            CameraPreset::Side => {
+                self.yaw = 0.0;
+                self.pitch = 0.08;
+            }
+        }
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
@@ -189,7 +181,9 @@ impl Camera3D {
         let eye_z = self.target[2] + self.distance * self.pitch.sin();
         let eye = [eye_x, eye_y, eye_z];
 
-        let proj = perspective(1.0, aspect, 0.1, self.distance * 5.0);
+        let near = (self.distance * 0.005).max(0.05);
+        let far = (self.distance * 25.0).max(2000.0);
+        let proj = perspective(0.85, aspect, near, far);
         let view = look_at(eye, self.target, [0.0, 0.0, 1.0]);
         mat4_multiply(&proj, &view)
     }
@@ -213,13 +207,46 @@ impl Camera2D {
         self.zoom = 1.0;
     }
 
+    pub fn fit_bounds(&mut self, bounds: &BoundingBox, aspect: f32) {
+        if !bounds.is_valid() {
+            self.reset();
+            return;
+        }
+        let model_w = (bounds.max_x - bounds.min_x).max(1.0);
+        let model_h = (bounds.max_y - bounds.min_y).max(1.0);
+        let c = bounds.center();
+        let safe_aspect = aspect.max(0.1);
+        let zoom_x = (2.0 * safe_aspect * 10.0 * 0.85) / model_w;
+        let zoom_y = (2.0 * 10.0 * 0.85) / model_h;
+        self.zoom = zoom_x.min(zoom_y).clamp(0.01, 1000.0);
+        self.pan = [c.x, c.y, 0.0];
+    }
+
+    /// Maps normalized device coordinates `[-1, 1]` to world XY coordinates.
+    pub fn screen_to_world(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> [f32; 2] {
+        let z = self.zoom.max(0.01);
+        let half_w = aspect * 10.0 / z;
+        let half_h = 10.0 / z;
+        [self.pan[0] + ndc_x * half_w, self.pan[1] + ndc_y * half_h]
+    }
+
+    /// Zooms smoothly keeping the world point under `(ndc_x, ndc_y)` stationary.
+    pub fn zoom_at(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32, factor: f32) {
+        let before = self.screen_to_world(ndc_x, ndc_y, aspect);
+        self.zoom = (self.zoom * factor).clamp(0.01, 1000.0);
+        let after = self.screen_to_world(ndc_x, ndc_y, aspect);
+        self.pan[0] += before[0] - after[0];
+        self.pan[1] += before[1] - after[1];
+    }
+
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let half_w = aspect * 10.0 / self.zoom;
-        let half_h = 10.0 / self.zoom;
+        let z = self.zoom.max(0.01);
+        let half_w = aspect * 10.0 / z;
+        let half_h = 10.0 / z;
         let left = -half_w + self.pan[0];
         let right = half_w + self.pan[0];
         let bottom = -half_h + self.pan[1];
         let top = half_h + self.pan[1];
-        orthographic(left, right, bottom, top, -1000.0, 1000.0)
+        orthographic(left, right, bottom, top, -2000.0, 2000.0)
     }
 }
